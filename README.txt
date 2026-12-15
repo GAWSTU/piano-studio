@@ -28,7 +28,7 @@ PLAYING TOGETHER
 
 HOTKEYS (while Roblox is focused)
   F8   pause / resume
-  Esc  panic: stop and release all keys
+  End  panic: stop and release all keys (Esc is free for Roblox's menu)
 
 Windows only. The app only types into a window whose title contains
 "Roblox" (change it in Settings).

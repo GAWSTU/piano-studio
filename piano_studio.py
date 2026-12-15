@@ -37,6 +37,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox
 
+import debuglog as dl
 import library
 import instruments as ins
 import party
@@ -84,6 +85,9 @@ DEFAULTS = {
     "include_drums": False,
     "instrument": "piano",            # piano | drums | trumpet (Song + Live keyboard)
     "drum_keys": dict(ins.DEFAULT_DRUM_KEYS),   # drum voice -> key (JJS drum kit)
+    "drum_overrides": {},
+    "track_as": {},                   # song name -> {"track index": "piano"|"trumpet"|"drums"}             # song name -> {"GM note": voice | "skip"} (Drum map)
+    "skip_intro": True,               # solo play starts at the first note, not at 0:00
     "tap_ms": 8,
     "gap_ms": 3,
     "shift_ms": 2,
@@ -92,7 +96,8 @@ DEFAULTS = {
     "focus_title": "Roblox",
     "chat_guard": True,
     "toggle_key": "F8",
-    "panic_key": "Esc",
+    "panic_key": "End",               # not Esc: Esc opens Roblox's menu
+    "panic_v": 2,
     "party_name": os.environ.get("USERNAME") or os.environ.get("USER") or "Player",
     "party_split": "Auto (smart)",
     "party_split_v": 2,               # bumped when the default split mode changed
@@ -100,6 +105,7 @@ DEFAULTS = {
     "party_accept_files": True,
     "library_sort": "name",           # library.SORTS
     "library_collapsed": "",          # folder names collapsed in the library, "\n"-joined
+    "detailed_log": True,             # logs/piano_studio.log gets every keystroke + focus change
     "auto_update": True,              # check GitHub for a new release on startup
     "update_last_check": 0.0,         # unix time of the last successful check
 }
@@ -213,6 +219,18 @@ try:
 except AttributeError:
     user32 = None
 
+try:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p,
+                                                ctypes.POINTER(ctypes.c_ulong)]
+except (AttributeError, OSError):
+    kernel32 = None
+
 
 def send_batch(actions):
     """[(scancode, keyup)] in ONE SendInput call so chord notes land together."""
@@ -223,6 +241,9 @@ def send_batch(actions):
         flags = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if up else 0)
         arr[i] = INPUT(type=INPUT_KEYBOARD, u=_U(ki=KEYBDINPUT(0, sc, flags, 0, 0)))
     sent = user32.SendInput(len(actions), arr, ctypes.sizeof(INPUT))
+    if dl.VERBOSE:
+        dl.detail("SendInput %s -> %d/%d", " ".join(f"{sc:02x}{'^' if up else 'v'}"
+                                                  for sc, up in actions), sent, len(actions))
     if sent != len(actions):
         raise OSError(f"SendInput sent {sent}/{len(actions)} "
                       f"(WinError {ctypes.get_last_error()})")
@@ -245,6 +266,46 @@ def foreground_title():
     return buf.value
 
 
+_exe_cache = {}
+
+
+def foreground_window():
+    """(title, exe file name) of the focused window, e.g. ("Roblox", "RobloxPlayerBeta.exe").
+    The exe is checked too, because some Roblox launchers/versions don't put "Roblox" in
+    the window title."""
+    if user32 is None:
+        return "", ""
+    hwnd = user32.GetForegroundWindow()
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(hwnd, buf, 256)
+    title = buf.value
+    exe = _exe_cache.get(hwnd)
+    if exe is None and kernel32 is not None and hwnd:
+        exe = ""
+        try:
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            h = kernel32.OpenProcess(0x1000, 0, pid.value)   # QUERY_LIMITED_INFORMATION
+            if not h:
+                dl.detail("OpenProcess(pid %s) failed, WinError %s", pid.value,
+                          ctypes.get_last_error())
+            if h:
+                try:
+                    pbuf = ctypes.create_unicode_buffer(520)
+                    size = ctypes.c_ulong(520)
+                    if kernel32.QueryFullProcessImageNameW(h, 0, pbuf, ctypes.byref(size)):
+                        exe = os.path.basename(pbuf.value)
+                finally:
+                    kernel32.CloseHandle(h)
+        except Exception:
+            dl.exception("couldn't read the focused window's program")
+            exe = ""
+        if len(_exe_cache) > 64:
+            _exe_cache.clear()
+        _exe_cache[hwnd] = exe
+    return title, exe or ""
+
+
 def key_down(vk):
     return bool(user32 and user32.GetAsyncKeyState(vk) & 0x8000)
 
@@ -263,9 +324,14 @@ class KeyEngine(threading.Thread):
         self.on_error = on_error
         self.q = queue.Queue()
         self._halt = threading.Event()
+        self.struck = 0
 
     def strike(self, keys):
         self.q.put(list(keys))
+        self.struck += 1
+        if dl.VERBOSE:
+            dl.detail("strike %s (queue %d)", "".join(key_label(c, sh) for c, sh in keys),
+                      self.q.qsize())
 
     def flush(self):
         while True:
@@ -307,6 +373,7 @@ class KeyEngine(threading.Thread):
                 if gap:
                     time.sleep(gap)
         except Exception as exc:
+            dl.exception("keystroke failed")
             release_modifiers()
             self.on_error(f"keystroke failed: {exc}")
 
@@ -599,6 +666,8 @@ class App(tk.Tk):
 
         self.settings = dict(DEFAULTS)
         self._load_settings()
+        dl.setup(APP_DIR, self.settings.get("detailed_log", True))
+        dl.info("Piano Studio %s starting", APP_VERSION)
         self._migrate_instrument_settings()
         self.cfg = dict(self.settings)       # thread-safe snapshot of current values
         self.ui_q = queue.Queue()
@@ -641,6 +710,8 @@ class App(tk.Tk):
             on_meta=lambda path, meta: self.ui_q.put(("lib_meta", path, meta)),
             on_idle=lambda: self.ui_q.put(("lib_idle",)))
         self._refresh_files()
+        self.lib_watch = library.Watcher(lambda: self.cfg["midi_dir"],
+                                         lambda: self.ui_q.put(("lib_changed",))).start()
         self.after(15, self._pump)
         self.after(250, self._status_tick)
         self.protocol("WM_DELETE_WINDOW", self._close)
@@ -648,6 +719,17 @@ class App(tk.Tk):
 
         if user32 is None:
             self.log("Not on Windows: keystrokes are disabled, preview still works.")
+        dl.environment({
+            "keystrokes": "SendInput" if user32 else "disabled (not Windows)",
+            "settings": {k: v for k, v in self.cfg.items()
+                         if k not in ("custom_profiles", "library_collapsed")},
+        })
+        self.report_callback_exception = self._tk_error
+
+    def _tk_error(self, exc, val, tb):
+        import traceback
+        dl.info("UI error:\n%s", "".join(traceback.format_exception(exc, val, tb)))
+        self.log(f"something went wrong: {val} (details in the log file)")
 
     # ---------------------------------------------------------------- settings
     def _load_settings(self):
@@ -673,7 +755,7 @@ class App(tk.Tk):
     def _vars(self):
         self.v = {}
         for key, default in DEFAULTS.items():
-            if key in ("custom_profiles", "drum_keys"):
+            if key in ("custom_profiles", "drum_keys", "drum_overrides", "track_as"):
                 continue
             val = self.settings[key]
             if isinstance(default, bool):
@@ -703,6 +785,8 @@ class App(tk.Tk):
             self.split_hint.config(text=party.SPLIT_HINTS.get(self.cfg["party_split"], ""))
         elif key == "instrument":
             self._instrument_changed()
+        elif key == "detailed_log":
+            dl.set_verbose(self.cfg["detailed_log"])
         self._save_settings()
 
     def _apply_profile(self):
@@ -872,11 +956,28 @@ class App(tk.Tk):
         self.log_toggle = ui.Button(strip, "Show log", self._toggle_log, "ghost", small=True,
                                     fit=("Hide log",))
         self.log_toggle.pack(side="right")
+        ui.Button(strip, "Log file", self._open_logs, "ghost", small=True).pack(side="right")
         self.log_wrap = ui.Card(pane, grow=True)
         self.log_box = ui.text_box(self.log_wrap.inner, height=5, font="mono_s", fg="muted")
         self.log_box.pack(fill="both", expand=True)
         self.log_box.configure(state="disabled")
         self.log_open = False
+
+    def _kq(self):
+        q = getattr(self.engine, "q", None)
+        return q.qsize() if q is not None else -1
+
+    def _open_logs(self):
+        folder = os.path.dirname(dl.PATH) if dl.PATH else os.path.join(APP_DIR, "logs")
+        dl.info("opening log folder")
+        try:
+            if os.name == "nt":
+                os.startfile(folder)
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", folder])
+        except OSError as exc:
+            self.log(f"couldn't open {folder}: {exc}")
 
     def _toggle_log(self):
         self.log_open = not self.log_open
@@ -1013,16 +1114,16 @@ class App(tk.Tk):
         th = ui.frame(det)
         th.pack(fill="x", pady=(0, S(6)))
         ui.label(th, "Tracks", "h2").pack(side="left")
-        ui.label(th, "Double-click a track to turn it on or off", "small", "faint").pack(
+        ui.label(th, "Double-click to turn on/off. Click Plays as to change what a track is", "small", "faint").pack(
             side="left", padx=(S(10), 0))
         tw = ui.Card(det, grow=True)
         tw.pack(fill="both", expand=True)
-        cols = ("use", "name", "notes", "range", "instrument")
+        cols = ("use", "name", "notes", "range", "instrument", "as")
         self.track_tv = ttk.Treeview(tw.inner, columns=cols, show="headings", height=2,
                                      selectmode="extended")
-        for c, w, anchor, title in zip(cols, (56, 220, 70, 100, 130),
-                                       ("w", "w", "e", "w", "w"),
-                                       ("Use", "Name", "Notes", "Range", "Instrument")):
+        for c, w, anchor, title in zip(cols, (40, 180, 54, 76, 84, 104),
+                                       ("w", "w", "e", "w", "w", "w"),
+                                       ("Use", "Name", "Notes", "Range", "Sound", "Plays as ▾")):
             self.track_tv.heading(c, text=title, anchor=anchor)
             self.track_tv.column(c, width=S(w), anchor=anchor, stretch=c == "name")
         self.track_tv.tag_configure("off", foreground=T["faint"])
@@ -1031,7 +1132,11 @@ class App(tk.Tk):
         self.track_tv.configure(yscrollcommand=tsb.set)
         tsb.pack(side="right", fill="y")
         self.track_tv.pack(fill="both", expand=True)
+        self.track_tv.bind("<Configure>", lambda e: self.track_tv.column(
+            "name", width=max(S(90), e.width - S(40 + 54 + 76 + 84 + 104) - S(4))))
         self.track_tv.bind("<Double-1>", self._toggle_track)
+        self.track_tv.bind("<Button-1>", self._track_click, add="+")
+        self.track_tv.bind("<Button-3>", self._track_menu)
         self.track_tv.bind("<space>", self._toggle_track)
 
         segr = ui.frame(det)
@@ -1040,6 +1145,8 @@ class App(tk.Tk):
         self.song_seg.pack(side="left")
         ui.Button(segr, "Export sheet…", self._export_sheet, "ghost", small=True,
                   icon="export").pack(side="right")
+        ui.Button(segr, "Drum map…", self._drum_map_dialog, "ghost", small=True).pack(
+            side="right", padx=(0, S(4)))
 
         self.tab_arr = low = ui.frame(det)
         low.columnconfigure((0, 1), weight=1, uniform="o")
@@ -1177,11 +1284,13 @@ class App(tk.Tk):
         self.players_tv = ttk.Treeview(pw.inner, columns=pcols, show=("tree", "headings"), height=5,
                                        selectmode="none")
         self.players_tv.column("#0", width=S(38), minwidth=S(38), stretch=False, anchor="center")
-        for c, w, anchor, title in zip(pcols, (130, 96, 70, 130, 56), ("w", "w", "w", "w", "e"),
-                                       ("Player", "Status", "Plays", "Part", "Notes")):
+        for c, w, anchor, title in zip(pcols, (130, 96, 74, 130, 56), ("w", "w", "w", "w", "e"),
+                                       ("Player", "Status", "Plays ▾", "Part", "Notes")):
             self.players_tv.heading(c, text=title, anchor=anchor)
             self.players_tv.column(c, width=S(w), anchor=anchor, stretch=c in ("name", "part"))
         self.players_tv.pack(fill="both", expand=True)
+        self.players_tv.bind("<Button-1>", self._player_click)
+        self.players_tv.bind("<Button-3>", lambda e: self._player_click(e, anywhere=True))
         self.seat_imgs = [_dot_image(self, c, S(10)) for c in ui.SEAT_COLORS]
 
         self.party_notice_lbl = ui.label(left, "", "small", "muted", wraplength=S(520))
@@ -1323,6 +1432,13 @@ class App(tk.Tk):
                   small=True).pack(side="left", padx=(S(8), 0))
         self._build_drum_keys(b)
 
+        g = ui.Group(b, "Logging").pack(fill="x", pady=(S(18), 0))
+        r = g.row("Detailed log", "Every keystroke, focus change and timing")
+        ui.Switch(r, self.v["detailed_log"]).pack(side="right")
+        r = g.row("Log file", "logs\\piano_studio.log - send it when reporting a bug")
+        ui.Button(r, "Open folder", self._open_logs, "secondary", small=True,
+                  icon="folder").pack(side="right")
+
     def _scroll_area(self, page):
         """Vertically scrollable frame filling the rest of `page` (wheel scrolls it)."""
         bg = ui.bg_of(page)
@@ -1351,10 +1467,14 @@ class App(tk.Tk):
 
         def wheel(e):
             w = e.widget
-            if inner.winfo_reqheight() <= cv.winfo_height() or not isinstance(w, tk.Misc):
-                return
-            if str(w).startswith(str(holder)) and not isinstance(w, ttk.Treeview):
+            try:
+                if not isinstance(w, tk.Misc) or not str(w).startswith(str(holder)):
+                    return
+                if isinstance(w, ttk.Treeview) or inner.winfo_reqheight() <= cv.winfo_height():
+                    return
                 cv.yview_scroll(-1 if e.delta > 0 else 1, "units")
+            except tk.TclError:
+                pass                              # this area's window was closed
 
         self.bind_all("<MouseWheel>", wheel, add="+")
         return inner
@@ -1362,6 +1482,7 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ small helpers
     def log(self, msg):
+        dl.info("log  %s", msg)
         line = time.strftime("%H:%M:%S  ") + msg
         self.log_box.configure(state="normal")
         self.log_box.insert("end", line + "\n")
@@ -1415,14 +1536,32 @@ class App(tk.Tk):
         self.after(15, self._pump)
 
     def blocked_reason(self):
+        reason = self._blocked_reason()
+        if reason != getattr(self, "_last_block", "unset"):
+            self._last_block = reason
+            title, exe = foreground_window() if user32 is not None else ("", "")
+            dl.info("focus  %s  | window \"%s\" (%s)", reason or "OK - typing allowed",
+                    title, exe or "?")
+        return reason
+
+    def _blocked_reason(self):
         if self.paused:
             return f"Paused ({self.cfg['toggle_key']})"
         if self.chat_paused:
             return "Paused (chat)"
         if self.cfg["require_focus"] and user32 is not None:
-            want = (self.cfg["focus_title"] or "").lower()
-            if want and want not in foreground_title().lower():
-                return f"Waiting for {self.cfg['focus_title']}"
+            want = (self.cfg["focus_title"] or "").lower().strip()
+            if want:
+                title, exe = foreground_window()
+                if want not in title.lower() and want not in exe.lower():
+                    seen = (title, exe)
+                    if seen != getattr(self, "_fg_seen", None):
+                        self._fg_seen = seen          # say once per window what we see
+                        self.ui_q.put(("log", f"waiting for {self.cfg['focus_title']}: the "
+                                              f"focused window is \"{title or '(no title)'}\""
+                                              f" ({exe or 'unknown app'})"))
+                    return f"Waiting for {self.cfg['focus_title']}"
+                self._fg_seen = None
         return None
 
     def _status_tick(self):
@@ -1446,6 +1585,7 @@ class App(tk.Tk):
         self.after(250, self._status_tick)
 
     def toggle_pause(self):
+        dl.info("pause hotkey/button (paused was %s)", self.paused)
         s = self.party
         if s and s.host and s.timeline and self._party_playing():
             # the host's pause is everyone's pause (and resume)
@@ -1460,8 +1600,12 @@ class App(tk.Tk):
             return
         self.paused = not self.paused
         self.ui_q.put(("log", "paused" if self.paused else "resumed"))
+        if (not self.paused and s and self.party_tl and self.party_part
+                and not self._party_playing()):
+            self.ui_q.put(("party_rejoin",))      # stopped (panic) mid-song: back on the beat
 
     def panic(self):
+        dl.info("PANIC")
         self.play_stop.set()
         self.paused = True
         self.engine.flush()
@@ -1479,7 +1623,7 @@ class App(tk.Tk):
             checks = {
                 "toggle": HOTKEYS.get(self.cfg["toggle_key"], 0x77),
                 "panic": HOTKEYS.get(self.cfg["panic_key"], 0x1B),
-                "slash": VK_SLASH, "enter": VK_RETURN,
+                "slash": VK_SLASH, "enter": VK_RETURN, "esc": 0x1B,
             }
             for name, vk in checks.items():
                 down = key_down(vk)
@@ -1493,8 +1637,8 @@ class App(tk.Tk):
                         if want in foreground_title().lower():
                             self.chat_paused = True
                             self.ui_q.put(("log", "chat opened: paused until Enter"))
-                    elif name == "enter" and self.chat_paused:
-                        self.chat_paused = False
+                    elif name in ("enter", "esc") and self.chat_paused:
+                        self.chat_paused = False          # Esc closes Roblox chat too
                         self.ui_q.put(("log", "chat closed: resumed"))
                 prev[name] = down
 
@@ -1564,6 +1708,9 @@ class App(tk.Tk):
                     continue
                 for ev, _ts in port.read(64):
                     status, note, vel = ev[0] & 0xF0, ev[1], ev[2]
+                    if dl.VERBOSE and status in (0x80, 0x90):
+                        dl.detail("midi in %s note=%d vel=%d", "on" if status == 0x90 and vel
+                                  else "off", note, vel)
                     is_on = status == 0x90 and vel > 0
                     is_off = status == 0x80 or (status == 0x90 and vel == 0)
                     if is_off and note in sounding:
@@ -1576,13 +1723,15 @@ class App(tk.Tk):
                         if c and self.blocked_reason() is None:
                             self.engine.strike([(c, False)])
                         continue
-                    fit = self.layout.fit(note + self.cfg["live_transpose"], self.cfg["fold"])
+                    lay = (ins.TRUMPET_LAYOUT if self._instrument() == "trumpet"
+                           else self.layout)                  # trumpet: its own 17 keys
+                    fit = lay.fit(note + self.cfg["live_transpose"], self.cfg["fold"])
                     if fit is None:
                         continue
                     self.ui_q.put(("hold", fit, True))
                     sounding[note] = fit
                     if self.blocked_reason() is None:
-                        self.engine.strike([self.layout.map[fit]])
+                        self.engine.strike([lay.map[fit]])
         finally:
             try:
                 port.close()
@@ -1676,6 +1825,10 @@ class App(tk.Tk):
         self.v["library_collapsed"].set("\n".join(sorted(collapsed)))
 
     def _on_library(self, kind, data):
+        if kind == "lib_changed":
+            dl.info("library folder changed on disk, rescanning")
+            self._refresh_files()
+            return
         if kind == "lib_meta":
             path, meta = data
             iid = next((i for i, p in self._files.items() if p == path), None)
@@ -1702,16 +1855,30 @@ class App(tk.Tk):
             if self._files[sel[0]] != self.current_file:
                 self._load_file(self._files[sel[0]])
 
+    def _song_gone(self, path):
+        self.log(f"\"{os.path.basename(path)}\" was moved or deleted - refreshed the list")
+        self._refresh_files()
+
     def _load_file(self, path):
+        if not os.path.isfile(path):
+            self._song_gone(path)
+            return
         try:
             self.tracks = read_tracks(path)
         except ImportError:
             messagebox.showerror("Missing library", "Run:  pip install mido")
             return
         except Exception as exc:
-            messagebox.showerror("Couldn't read file", str(exc))
+            if not os.path.isfile(path):          # deleted while we were reading it
+                self._song_gone(path)
+                return
+            dl.exception(f"couldn't read {path}")
+            self.log(f"couldn't read \"{os.path.basename(path)}\": {exc}")
             return
         self.current_file = path
+        saved = (self.cfg.get("track_as") or {}).get(self._song_key()) or {}
+        for t in self.tracks:
+            t["as"] = saved.get(str(t["index"]), "auto")
         self._fill_tracks_default()
         self.v["file_transpose"].set(0)
         name = os.path.splitext(os.path.basename(path))[0]
@@ -1749,9 +1916,8 @@ class App(tk.Tk):
             if not any(self.track_use.values()):
                 self.log("this song has no drum tracks")
         elif instr == "trumpet":
-            ranked = ins.rank_trumpet_tracks(self.tracks)
-            best = ranked[0] if ranked else None
-            self.track_use = {t["index"]: t is best for t in self.tracks}
+            picked = {id(t) for t in ins.pick_trumpet_tracks(self.tracks)}
+            self.track_use = {t["index"]: id(t) in picked for t in self.tracks}
         else:
             self.track_use = {t["index"]: (not ins.is_drum_track(t) or self.cfg["include_drums"])
                               for t in self.tracks}
@@ -1765,12 +1931,107 @@ class App(tk.Tk):
             self.track_tv.insert("", "end", iid=str(t["index"]), tags=("on" if on else "off",),
                                  values=("On" if on else "Off", t["name"][:34], len(t["notes"]),
                                          f"{note_label(t['low'])}-{note_label(t['high'])}",
-                                         t["instrument"]))
+                                         t["instrument"], self._plays_as_text(t)))
         self.track_tv.configure(height=max(3, min(6, len(self.tracks))))
         keep = [i for i in sel if self.track_tv.exists(i)]
         if keep:
             self.track_tv.selection_set(keep)
         self._song_meta()
+
+    _ROLE_SHORT = {"drums": "drums", "melody/lead": "melody", "brass": "melody",
+                   "bass": "bass", "chords/accomp": "chords", "piano": "piano"}
+
+    def _player_click(self, e, anywhere=False):
+        """Host: click a player's "Plays" cell (or right-click the row) to reassign them."""
+        s = self.party
+        row = self.players_tv.identify_row(e.y)
+        if not s or not row.startswith("p:"):
+            return None
+        if not anywhere and self.players_tv.identify_column(e.x) != "#3":
+            return None
+        pid = row[2:]
+        if not s.host and pid != s.id:
+            self.log("only the host can change other players' instruments")
+            return "break"
+        m = tk.Menu(self, tearoff=0, bg=T["card"], fg=T["fg"], activebackground=T["focus"],
+                    activeforeground="#ffffff", bd=0)
+        for key in ins.INSTRUMENT_KEYS:
+            m.add_command(label=ins.instrument_name(key),
+                          command=lambda k=key: self._assign_player(pid, k))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+        return "break"
+
+    def _assign_player(self, pid, key):
+        s = self.party
+        if not s:
+            return
+        if pid == s.id:
+            if hasattr(self, "instr_name"):
+                self.instr_name.set(ins.instrument_name(key))
+            return
+        s.assign_instrument(pid, key)
+        self._party_view()
+
+    def _plays_as_text(self, t):
+        a = ins.track_as(t)
+        if a != "auto":
+            return ins.TRACK_AS_NAMES[a]
+        return f"Auto · {self._ROLE_SHORT.get(ins.classify_track(t), '?')}"
+
+    def _track_click(self, e):
+        if self.track_tv.identify_region(e.x, e.y) != "cell":
+            return None
+        col = self.track_tv.identify_column(e.x)
+        row = self.track_tv.identify_row(e.y)
+        if row and col == f"#{len(self.track_tv['columns'])}":
+            if row not in self.track_tv.selection():
+                self.track_tv.selection_set(row)
+            self._track_menu(e)
+            return "break"
+        return None
+
+    def _track_menu(self, e):
+        row = self.track_tv.identify_row(e.y)
+        if row and row not in self.track_tv.selection():
+            self.track_tv.selection_set(row)
+        sel = [int(i) for i in self.track_tv.selection()]
+        if not sel:
+            return "break"
+        m = tk.Menu(self, tearoff=0, bg=T["card"], fg=T["fg"], activebackground=T["focus"],
+                    activeforeground="#ffffff", bd=0)
+        for a in ins.TRACK_AS:
+            label = ins.TRACK_AS_NAMES[a] + ("  (detect it)" if a == "auto" else "")
+            m.add_command(label=label, command=lambda a=a: self._set_track_as(sel, a))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+        return "break"
+
+    def _set_track_as(self, indexes, a):
+        key = self._song_key()
+        allmap = dict(self.settings.get("track_as") or {})
+        song = dict(allmap.get(key) or {})
+        for t in self.tracks:
+            if t["index"] in indexes:
+                t["as"] = a
+                t.pop("_role", None)
+                if a == "auto":
+                    song.pop(str(t["index"]), None)
+                else:
+                    song[str(t["index"])] = a
+                self.log(f"track \"{t['name']}\" plays as {ins.TRACK_AS_NAMES[a]}")
+        if song:
+            allmap[key] = song
+        else:
+            allmap.pop(key, None)
+        self.settings["track_as"] = allmap
+        self.cfg["track_as"] = allmap
+        self._save_settings()
+        self._fill_tracks_default()
 
     def _toggle_track(self, event=None):
         for iid in self.track_tv.selection():
@@ -1808,6 +2069,10 @@ class App(tk.Tk):
     def _autofit(self):
         if self._instrument() == "drums":
             self.log("auto-fit is for piano and trumpet; drums aren't transposed")
+            return
+        if self._instrument() == "trumpet":
+            self.log("trumpet moves the melody by whole octaves to fit its 17 keys "
+                     "automatically; Transpose still shifts it on top")
             return
         raw = self._selected_notes(transpose=0)
         if not raw:
@@ -1876,6 +2141,92 @@ class App(tk.Tk):
             lines.append("Timing looks comfortable.")
         self._set_analysis("\n".join(lines))
 
+    def _drum_map_dialog(self):
+        """Per-song drum map: which in-game pad each drum sound of this song hits."""
+        if not self.tracks:
+            self.log("load a song first")
+            return
+        drums = self._instrument() == "drums"
+        notes = []
+        for t in self.tracks:
+            if ins.is_drum_track(t) and (not drums or self.track_use.get(t["index"])):
+                notes.extend(ins.drum_notes(t))
+            elif drums and self.track_use.get(t["index"]):
+                notes.extend(t["notes"])          # a normal track the user turned on as drums
+        if not notes:
+            self.log("this song has no drum tracks; on Drums, turn on the tracks to use as drums")
+            return
+        hits = {}
+        for _w, n in notes:
+            hits[n] = hits.get(n, 0) + 1
+        key = self._song_key()
+        current = self._drum_map()
+        voices = ins.DRUM_VOICES + [ins.SKIP]
+        names = [ins.DRUM_VOICE_NAMES[v] for v in ins.DRUM_VOICES] + ["Skip (don't play)"]
+        keys = ins.drum_keys(self.cfg)
+
+        win = tk.Toplevel(self)
+        win.title("Drum map")
+        win.configure(bg=T["bg"])
+        win.transient(self)
+        win.geometry(f"{S(520)}x{min(S(640), S(170) + S(40) * len(hits))}")
+        top = ui.frame(win)
+        top.pack(fill="x", padx=S(18), pady=(S(16), S(8)))
+        ui.label(top, "Drum map", "h2").pack(anchor="w")
+        ui.label(top, f"Which pad each drum sound in \"{os.path.basename(self.current_file)}\" "
+                      f"hits. Saved for this song only.", "small", "muted",
+                 wraplength=S(470)).pack(anchor="w", pady=(S(2), 0))
+        body = ui.frame(win)
+        body.pack(fill="both", expand=True, padx=S(18))
+        area = self._scroll_area(body)
+        area.columnconfigure(1, weight=1)
+        chosen = {}
+
+        def save(*_a):
+            out = {}
+            for n, var in chosen.items():
+                v = voices[names.index(var.get())]
+                default = ins.GM_DRUMS.get(n) or ins.SKIP
+                if v != default:
+                    out[str(n)] = v
+            ov = dict(self.settings.get("drum_overrides") or {})
+            if out:
+                ov[key] = out
+            else:
+                ov.pop(key, None)
+            self.settings["drum_overrides"] = ov
+            self.cfg["drum_overrides"] = ov
+            self._save_settings()
+            dl.info("drum map for %r: %s", key, out or "defaults")
+
+        for row, n in enumerate(sorted(hits, key=lambda n: -hits[n])):
+            v = ins.drum_voice(n, current) or ins.SKIP
+            ui.label(area, f"{n:>3}", "mono_s", "faint").grid(row=row, column=0, sticky="w",
+                                                             pady=S(4))
+            ui.label(area, f"{ins.drum_sound_name(n)}   {hits[n]} hits", "body",
+                     "fg").grid(row=row, column=1, sticky="w", padx=(S(10), S(10)))
+            var = tk.StringVar(value=names[voices.index(v)])
+            chosen[n] = var
+            cb = ttk.Combobox(area, textvariable=var, values=names, state="readonly", width=16)
+            cb.grid(row=row, column=2, sticky="e", padx=(0, S(6)))
+            kl = ui.label(area, "", "mono_s", "muted", width=3)
+            kl.grid(row=row, column=3, sticky="e")
+
+            def show_key(_e=None, var=var, kl=kl):
+                vv = voices[names.index(var.get())]
+                kl.config(text=keys[vv].upper() if vv != ins.SKIP else "-")
+            show_key()
+            var.trace_add("write", lambda *_a, f=show_key: (f(), save()))
+
+        bot = ui.frame(win)
+        bot.pack(fill="x", padx=S(18), pady=S(14))
+
+        def reset():
+            for n, var in chosen.items():
+                var.set(names[voices.index(ins.GM_DRUMS.get(n) or ins.SKIP)])
+        ui.Button(bot, "Reset to defaults", reset, "ghost", small=True).pack(side="left")
+        ui.Button(bot, "Done", win.destroy, "primary", small=True).pack(side="right")
+
     def _export_sheet(self):
         events, _ = self._events()
         if not events:
@@ -1895,6 +2246,11 @@ class App(tk.Tk):
             if self.settings.get("party_split") == "Low to high (by pitch)":
                 self.settings["party_split"] = party.SPLIT_MODES[0]
             self.settings["party_split_v"] = 2
+        if self.settings.get("panic_v", 1) < 2:
+            # Esc as panic stopped the song every time someone opened Roblox's menu
+            if self.settings.get("panic_key") == "Esc":
+                self.settings["panic_key"] = "End"
+            self.settings["panic_v"] = 2
         if self.settings.get("party_split") not in party.SPLIT_MODES:
             self.settings["party_split"] = party.SPLIT_MODES[0]
         keys = ins.drum_keys(self.settings)
@@ -1960,12 +2316,30 @@ class App(tk.Tk):
         self.cfg["drum_keys"] = dk
         self._save_settings()
 
-    def _build_for(self, instrument, notes):
-        return ins.build_events_for(instrument, notes, self.cfg, self.layout, build_events)
+    def _song_key(self, title=None):
+        if title is None:
+            title = os.path.splitext(os.path.basename(self.current_file or ""))[0]
+        return str(title or "").strip().lower()
+
+    def _drum_map(self, title=None):
+        return dict((self.cfg.get("drum_overrides") or {}).get(self._song_key(title)) or {})
+
+    def _build_for(self, instrument, notes, title=None):
+        cfg = self.cfg
+        if ins.instrument_key(instrument) == "drums":
+            cfg = dict(cfg, _drum_map=self._drum_map(title))
+        return ins.build_events_for(instrument, notes, cfg, self.layout, build_events)
 
     def _play_file(self, send):
         events, _ = self._events()
         if events:
+            first = events[0][0]
+            if self.cfg.get("skip_intro", True) and first > 1.5:
+                cut = first - 0.5               # keep a short breath before the first note
+                events = [(w - cut, k) for w, k in events]
+                self.log(f"first note is at {fmt_t(first / max(0.05, self.cfg['speed']))}, "
+                         f"skipping the silence before it")
+            dl.info("play  first note at %.2fs (song time), %d events", first, len(events))
             self.start_playback(events, send, max(0.05, self.cfg["speed"]),
                                 os.path.basename(self.current_file), mode="song")
 
@@ -2038,8 +2412,14 @@ class App(tk.Tk):
                     q.put(("countdown", None))
                 start = time.perf_counter()
             q.put(("log", f"{'playing' if send else 'previewing'} {label}"))
+            dl.info("play  %s  events=%d speed=%.2f send=%s party=%s length=%.1fs "
+                    "instrument=%s focus=%s/%r", label, len(events), speed, send, party_mode,
+                    total, self.cfg.get("instrument"), self.cfg["require_focus"],
+                    self.cfg["focus_title"])
             last_prog = 0
             skipped = 0
+            struck0 = getattr(self.engine, 'struck', 0)
+            worst_lag, last_report = 0.0, time.perf_counter()
             for when, keys in events:
                 blocked = False
                 while True:
@@ -2065,14 +2445,27 @@ class App(tk.Tk):
                     self.engine.strike([(c, s) for _, c, s in keys])
                 q.put(("flash", [n for n, _, _ in keys], color))
                 now = time.perf_counter()
+                lag = now - (start + when / speed)
+                worst_lag = max(worst_lag, lag)
+                if now - last_report > 2.0:
+                    last_report = now
+                    dl.info("play  t=%.1fs/%.1fs struck=%d skipped=%d key-queue=%d "
+                            "worst-lag=%.0fms blocked=%s", when / speed, total,
+                            getattr(self.engine, 'struck', 0) - struck0, skipped, self._kq(),
+                            worst_lag * 1000, self.blocked_reason() if send else "-")
                 if now - last_prog > 0.1:
                     q.put(("progress", when / speed, total))
                     last_prog = now
             q.put(("progress", total if not self.play_stop.is_set() else 0, total))
             done = "stopped" if self.play_stop.is_set() else "finished"
+            dl.info("play  %s: %d chords sent to the key engine, %d skipped, worst lag %.0f ms",
+                    done, getattr(self.engine, 'struck', 0) - struck0, skipped, worst_lag * 1000)
             if skipped:
                 done += f" ({skipped} note(s) skipped while paused or unfocused)"
             q.put(("log", done))
+        except Exception as exc:
+            dl.exception("playback crashed")
+            q.put(("log", f"playback crashed: {exc} (details in the log file)"))
         finally:
             q.put(("play_ended",))
 
@@ -2128,9 +2521,17 @@ class App(tk.Tk):
                         q.put(("countdown", None))
                     if last_prog == 0.0:
                         q.put(("log", f"playing {label}"))
+                        dl.info("party play  %s events=%d speed=%.2f send=%s instrument=%s "
+                                "clock synced=%s offset-age=%s", label, len(events), speed,
+                                send, (self.party_part or {}).get("instrument"),
+                                s.clock.synced, s.clock.age())
                         last_prog = now - 1
                     shown = None
                 if now - last_look > 0.25:              # housekeeping, a few times a second
+                    if int(now) % 3 == 0 and int(last_look) % 3 != 0:
+                        dl.info("party play  pos=%.1fs/%.1fs note %d/%d skipped=%d jumped=%d "
+                                "key-queue=%d paused=%s", pos, total, i, len(events), skipped,
+                                jumped, self._kq(), (tl or {}).get("paused"))
                     last_look = now
                     if send and self.blocked_reason():
                         blocked_since = blocked_since or now
@@ -2176,6 +2577,11 @@ class App(tk.Tk):
             if jumped:
                 notes.append(f"{jumped} skipped catching up")
             q.put(("log", done + (f" ({', '.join(notes)})" if notes else "")))
+            dl.info("party play  %s: notes %d/%d skipped=%d jumped=%d", done, i, len(events),
+                    skipped, jumped)
+        except Exception as exc:
+            dl.exception("party playback crashed")
+            q.put(("log", f"party playback crashed: {exc} (details in the log file)"))
         finally:
             q.put(("play_ended", me))
 
@@ -2495,7 +2901,8 @@ class App(tk.Tk):
             return
         if self._party_playing() and self.party_run == part.get("seq"):
             return                           # already following the timeline
-        events, _stats = self._build_for(part.get("instrument", "piano"), part["notes"])
+        events, _stats = self._build_for(part.get("instrument", "piano"), part["notes"],
+                                         part.get("title"))
         if not events:
             self.log("your part is empty, sitting this one out")
             return
@@ -2533,6 +2940,17 @@ class App(tk.Tk):
                     self._party_begin()          # not playing (panic, missed start): jump in
         elif kind == "party_view":
             pass                                 # just redraw
+        elif kind == "party_rejoin":
+            if self.party_tl and self.party_part and not self._party_playing():
+                self.log("joining back in on the beat")
+                self._party_begin()
+        elif kind == "party_assign":
+            inst = data[0]
+            self.log(f"the host put you on {ins.instrument_name(inst)}")
+            if hasattr(self, "instr_name"):
+                self.instr_name.set(ins.instrument_name(inst))   # -> _instrument_changed
+            elif getattr(self, "v", None):
+                self.v["instrument"].set(inst)
         elif kind == "party_song":
             if self.play_mode == "party" and self.party_run != data[0].get("seq"):
                 self.stop_playback()             # a new song replaces the one playing
@@ -2561,7 +2979,9 @@ class App(tk.Tk):
                 self.log(f"the host paused at {fmt_t(tl['pos'])}")
                 self._party_begin()
             elif self.paused and tl["pos"] > 0 and not self._party_playing():
-                self.log("the host resumed; press Re-sync to join back in")
+                self.paused = False              # a panic/pause stopped this PC: rejoin
+                self.log("the host resumed: joining back in on the beat")
+                self._party_begin()
             else:
                 if was and was.get("paused"):
                     self.log("the host resumed")
@@ -2620,7 +3040,10 @@ class App(tk.Tk):
             if ver and s.version and ver != s.version and not you:
                 name += f"  v{ver}"
                 odd.append(p["name"])
-            self.players_tv.insert("", "end", image=self.seat_imgs[i % len(self.seat_imgs)],
+                if getattr(self, "updater", None) and self.cfg.get("auto_update", True):
+                    self.updater.check_soon_for(ver)
+            self.players_tv.insert("", "end", iid="p:" + p["id"],
+                                   image=self.seat_imgs[i % len(self.seat_imgs)],
                                    values=(name, status,
                                            str(p.get("instrument") or "piano").capitalize(),
                                            p.get("part") or "", p.get("notes") or ""))
