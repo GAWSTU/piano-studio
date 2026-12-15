@@ -16,6 +16,8 @@ Standard library only.
 
 import bisect
 import base64
+
+import debuglog as dl
 import json
 import zlib
 import secrets
@@ -293,11 +295,15 @@ class Relay:
             return
         if not isinstance(msg, dict) or msg.get("app") != APP_TAG:
             return
+        dl.detail("relay in  %s from=%s %s", msg.get("k"), msg.get("from"),
+                  {k: v for k, v in msg.items() if k not in ("app", "k", "from", "d", "notes")})
         att = ev.get("attachment") or {}
         self.on_message(msg, att.get("url"))
 
     # ---- send (ordered within each queue; control messages go before bulk ones)
     def send(self, obj, bulk=False):
+        dl.detail("relay out %s %s", obj.get("k"), {k: v for k, v in obj.items()
+                                                    if k not in ("app", "k", "d", "notes")})
         self._queue(("msg", obj, None, None), bulk)
 
     def send_file(self, obj, blob, filename):
@@ -413,6 +419,7 @@ def decode_notes(text):
 # =============================================================================
 #
 #   hello  {name, inst, ver}         joiner -> all      "I'm here"
+#   assign {to, inst}                host -> player     "you're on drums now"
 #   roster {players, seq, rev, tl}   host   -> all      authoritative player list
 #   inst   {inst}                    player -> host     "I switched instrument"
 #   part   {to, seq, i, n, d, ...}   host   -> all      one player's part, in chunks
@@ -514,6 +521,7 @@ class Session:
         return True
 
     def _on_status(self, status):
+        dl.info("relay status: %s", status)
         first = status == "connected" and not self.connected
         if status == "connected":
             self.connected = True
@@ -599,6 +607,24 @@ class Session:
         else:
             self._send("inst", inst=name)
             self.emit("party_roster")
+
+    def assign_instrument(self, pid, name):
+        """Host: change what another player plays. They switch their own picker too."""
+        if not self.host:
+            return
+        name = clean_instrument(name)
+        if pid == self.id:
+            self.set_instrument(name)
+            return
+        who = next((p for p in self.players if p["id"] == pid), None)
+        if who is None:
+            return
+        who["instrument"] = name
+        self._send("assign", to=pid, inst=name)
+        self._broadcast_roster()
+        if self.song_meta and self.song_inst.get(pid, name) != name:
+            self.emit("log", f"{who['name']} is now on {name}: press Send parts again "
+                             "so their part matches")
 
     # ---- the shared song position
     def position(self, tl=None):
@@ -741,6 +767,13 @@ class Session:
                 "paused": True, "seq": msg.get("seq"), "rev": msg.get("rev")})
         elif k == "stop":
             self._take_timeline(msg.get("rev"), None)
+        elif k == "assign" and msg.get("to") == self.id:
+            inst = clean_instrument(msg.get("inst"))
+            self.instrument = inst
+            mine = self.me()
+            if mine is not None:
+                mine["instrument"] = inst
+            self.emit("party_assign", inst)
         elif k == "end":
             self.emit("party_closed", "The host ended the party.")
 
@@ -785,8 +818,9 @@ class Session:
         self._send("ready", seq=seq)
 
     def _watch_chunks(self, seq, n):
-        """Player: some chunks of our part never came. Ask for just those."""
-        for _ in range(4):
+        """Player: some chunks of our part never came. Ask for just those (a few more
+        times on a lossy link: the asks and the answers can both get lost)."""
+        for _ in range(8):
             while True:
                 quiet = time.monotonic() - self._chunk_at
                 if quiet >= self.CHUNK_WAIT:
@@ -929,11 +963,25 @@ class Session:
                 self._send(kind, **{k: v for k, v in tl.items() if k != "paused"})
         return tl
 
-    def start_all(self, lead_in):
-        """Returns the new timeline (its "at" is the shared start time)."""
+    def start_all(self, lead_in, pos=0.0):
+        """Returns the new timeline (its "at" is the shared start time). `pos` starts
+        everyone part-way into the song (seconds of playback)."""
         return self._set_timeline("start", {
-            "at": self.clock.now() + max(2.0, lead_in), "pos": 0.0, "paused": False,
-            "seq": self.song_seq})
+            "at": self.clock.now() + max(2.0, lead_in), "pos": round(max(0.0, pos), 3),
+            "paused": False, "seq": self.song_seq})
+
+    def seek_all(self, pos):
+        """Host scrubbed the bar mid-song: everyone jumps to `pos` together (after a short
+        lead-in), or, while paused, waits there."""
+        tl = self.timeline
+        if not tl:
+            return None
+        pos = round(max(0.0, pos), 3)
+        if tl.get("paused"):
+            return self._set_timeline("pause", {"at": 0.0, "pos": pos, "paused": True,
+                                                "seq": tl["seq"]})
+        return self._set_timeline("start", {"at": self.clock.now() + self.RESUME_LEAD,
+                                            "pos": pos, "paused": False, "seq": tl["seq"]})
 
     def pause_all(self):
         """Freeze everyone at the host's current position. None if nothing is running."""

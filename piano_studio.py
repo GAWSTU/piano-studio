@@ -1108,7 +1108,7 @@ class App(tk.Tk):
         pr.pack(fill="x", pady=(S(12), S(12)))
         self.time_lbl = ui.label(pr, "0:00 / 0:00", "mono_s", "muted")
         self.time_lbl.pack(side="right", padx=(S(12), 0))
-        self.progress = ui.Progress(pr)
+        self.progress = ui.Progress(pr, on_seek=self._song_seek)
         self.progress.pack(side="left", fill="x", expand=True)
 
         th = ui.frame(det)
@@ -1299,7 +1299,7 @@ class App(tk.Tk):
         pp.pack(fill="x", pady=(S(12), 0))
         self.party_time = ui.label(pp, "", "mono_s", "muted")
         self.party_time.pack(side="right", padx=(S(12), 0))
-        self.party_progress = ui.Progress(pp)
+        self.party_progress = ui.Progress(pp, on_seek=self._party_seek)
         self.party_progress.pack(side="left", fill="x", expand=True)
 
         # host controls
@@ -1887,7 +1887,9 @@ class App(tk.Tk):
         self._set_analysis("Open the Analysis tab for range and timing stats.")
         if self.song_seg.index == 1:
             self._analyze()
+        self.start_at = 0.0
         self.progress.set(0)
+        self.progress.set_mark(None)
         self.time_lbl.config(text=f"0:00 / {fmt_t(self._song_len())}")
         self._party_view()
 
@@ -2330,17 +2332,93 @@ class App(tk.Tk):
             cfg = dict(cfg, _drum_map=self._drum_map(title))
         return ins.build_events_for(instrument, notes, cfg, self.layout, build_events)
 
+    def _party_len(self):
+        """Length of the party song (playback seconds): the whole song when the host has it
+        loaded, else the end of this player's own part."""
+        part = self.party_part or {}
+        sp = max(0.05, part.get("speed") or 1.0)
+        cur = os.path.splitext(os.path.basename(self.current_file or ""))[0]
+        if self.tracks and cur == part.get("title"):
+            return self._song_raw_len() / sp
+        notes = part.get("notes") or []
+        return max((w for w, _ in notes), default=0.0) / sp
+
+    def _party_seek(self, frac, done):
+        """Party scrubber (host only): pick where Start together begins, or move everyone
+        there mid-song."""
+        s = self.party
+        if not s or not self.party_part:
+            return
+        if not s.host:
+            if done:
+                self.log("only the host can move the song; press Re-sync if you're off")
+            return
+        total = self._party_len()
+        pos = frac * total
+        running = bool(s.timeline) and self._party_playing()
+        self.party_time.config(text=f"{'to' if running else 'from'} {fmt_t(pos)} / "
+                                    f"{fmt_t(total)}")
+        self.party_progress.set_mark(frac if pos > 0.05 else None)
+        if not done:
+            return
+        if running:
+            tl = s.seek_all(pos)
+            if tl:
+                self.party_tl = tl
+                self.log(f"moved everyone to {fmt_t(pos)}")
+                self._party_begin()
+            self.party_progress.set_mark(None)
+            self.party_start_from = 0.0
+        else:
+            self.party_start_from = pos
+            self.log(f"Start together will begin at {fmt_t(pos)}" if pos > 0.05 else
+                     "Start together will begin at the start")
+
+    def _song_raw_len(self):
+        ends = [t["notes"][-1][0] for t in self.tracks if t["notes"]]
+        return max(ends) if ends else 0.0
+
+    def _song_seek(self, frac, done):
+        """Song page scrubber: pick where playback starts (or jump, while playing)."""
+        if not self.tracks:
+            return
+        sp = max(0.05, self.cfg["speed"])
+        pos = frac * self._song_raw_len()
+        self.start_at = pos
+        self.progress.set_mark(frac if pos > 0.05 else None)
+        playing = (self.play_mode == "song" and self.play_thread
+                   and self.play_thread.is_alive())
+        self.time_lbl.config(text=f"from {fmt_t(pos / sp)} / {fmt_t(self._song_len())}")
+        if not playing:
+            self.progress.set(0)
+        if done:
+            dl.info("seek  start at %.2fs (song time)%s", pos, " - jumping" if playing else "")
+            if playing:
+                send = self._last_send
+                self.stop_playback()
+                self.play_thread.join(1.0)
+                self.after(60, lambda: self._play_file(send))
+
     def _play_file(self, send):
         events, _ = self._events()
         if events:
+            sp = max(0.05, self.cfg["speed"])
             first = events[0][0]
-            if self.cfg.get("skip_intro", True) and first > 1.5:
-                cut = first - 0.5               # keep a short breath before the first note
-                events = [(w - cut, k) for w, k in events]
-                self.log(f"first note is at {fmt_t(first / max(0.05, self.cfg['speed']))}, "
+            seek = getattr(self, "start_at", 0.0) or 0.0
+            if seek > 0.05:
+                self.log(f"starting at {fmt_t(seek / sp)}")
+            elif self.cfg.get("skip_intro", True) and first > 1.5:
+                seek = first - 0.5              # keep a short breath before the first note
+                self.log(f"first note is at {fmt_t(first / sp)}, "
                          f"skipping the silence before it")
-            dl.info("play  first note at %.2fs (song time), %d events", first, len(events))
-            self.start_playback(events, send, max(0.05, self.cfg["speed"]),
+            events = [e for e in events if e[0] >= seek - 1e-6]
+            if not events:
+                self.log("no notes after that point: drag the bar further left")
+                return
+            dl.info("play  from %.2fs (song time), first note %.2fs, %d events", seek, first,
+                    len(events))
+            self._play_from, self._last_send = seek, send
+            self.start_playback(events, send, sp,
                                 os.path.basename(self.current_file), mode="song")
 
     # ------------------------------------------------------------- playback
@@ -2410,7 +2488,10 @@ class App(tk.Tk):
                                             f", starting in {i}"))
                         time.sleep(1)
                     q.put(("countdown", None))
-                start = time.perf_counter()
+                seek = getattr(self, "_play_from", 0.0) or 0.0
+                self._play_from = 0.0
+                # song time `seek` is played half a second from now (a breath to get ready)
+                start = time.perf_counter() - seek / speed + (0.5 if seek > 0 else 0.0)
             q.put(("log", f"{'playing' if send else 'previewing'} {label}"))
             dl.info("play  %s  events=%d speed=%.2f send=%s party=%s length=%.1fs "
                     "instrument=%s focus=%s/%r", label, len(events), speed, send, party_mode,
@@ -2751,6 +2832,8 @@ class App(tk.Tk):
                            "label": lab_id[s.id], "seq": s.song_seq,
                            "instrument": inst_id[s.id]}
         self.party_tl = None                 # a new song ends whatever was playing
+        self.party_start_from = 0.0
+        self.party_progress.set_mark(None)
         if self.play_mode == "party":
             self.stop_playback()
         self.log(f"sent {len(players)} part(s) of {title}")
@@ -2854,7 +2937,10 @@ class App(tk.Tk):
         if waiting:
             self.log("no part yet (they join in when it arrives): " + ", ".join(waiting))
         self.paused = False
-        self.party_tl = s.start_all(max(3, int(self.cfg["countdown"] or 0)))
+        pos = getattr(self, "party_start_from", 0.0) or 0.0
+        self.party_tl = s.start_all(max(3, int(self.cfg["countdown"] or 0)), pos)
+        if pos:
+            self.log(f"starting everyone at {fmt_t(pos)}")
         self._party_begin()
         self._party_view()
 

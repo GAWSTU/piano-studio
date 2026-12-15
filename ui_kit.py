@@ -398,21 +398,56 @@ class Switch(tk.Canvas):
 
 # ---------------------------------------------------------------- Progress
 class Progress(tk.Canvas):
-    def __init__(self, parent, color=None):
-        super().__init__(parent, height=S(4), bg=bg_of(parent), highlightthickness=0, bd=0)
+    """Thin progress bar. With on_seek it becomes a scrubber: click or drag anywhere on it;
+    on_seek(frac, done) is called while dragging (done=False) and on release (done=True).
+    `mark` (0..1 or None) draws a small handle, e.g. the chosen start time."""
+
+    def __init__(self, parent, color=None, on_seek=None):
+        h = S(16) if on_seek else S(4)
+        super().__init__(parent, height=h, bg=bg_of(parent), highlightthickness=0, bd=0,
+                         cursor="hand2" if on_seek else "")
         self.frac, self.color = 0.0, color or T["focus"]
+        self.mark, self.on_seek, self._hover = None, on_seek, False
         self.bind("<Configure>", lambda e: self._draw())
+        if on_seek:
+            self.bind("<Button-1>", lambda e: self._seek(e, False))
+            self.bind("<B1-Motion>", lambda e: self._seek(e, False))
+            self.bind("<ButtonRelease-1>", lambda e: self._seek(e, True))
+            self.bind("<Enter>", lambda e: self._set_hover(True))
+            self.bind("<Leave>", lambda e: self._set_hover(False))
+
+    def _set_hover(self, on):
+        self._hover = on
+        self._draw()
+
+    def _seek(self, e, done):
+        w = max(1, self.winfo_width())
+        frac = max(0.0, min(1.0, e.x / w))
+        self.on_seek(frac, done)
 
     def set(self, frac):
         self.frac = max(0.0, min(1.0, frac))
         self._draw()
 
+    def set_mark(self, frac):
+        self.mark = None if frac is None else max(0.0, min(1.0, frac))
+        self._draw()
+
     def _draw(self):
         self.delete("all")
-        w, h = self.winfo_width(), self.winfo_height()
-        round_rect(self, 0, 0, w, h, h / 2, fill=T["surf4"], outline="")
+        w, H = self.winfo_width(), self.winfo_height()
+        h = S(6) if (self.on_seek and self._hover) else S(4)
+        y0 = (H - h) / 2
+        round_rect(self, 0, y0, w, y0 + h, h / 2, fill=T["surf4"], outline="")
         if self.frac > 0:
-            round_rect(self, 0, 0, max(h, w * self.frac), h, h / 2, fill=self.color, outline="")
+            round_rect(self, 0, y0, max(h, w * self.frac), y0 + h, h / 2, fill=self.color,
+                       outline="")
+        if self.on_seek:
+            f = self.mark if self.mark is not None else (self.frac if self._hover else None)
+            if f is not None:
+                x, r = w * f, S(6)
+                self.create_oval(x - r, H / 2 - r, x + r, H / 2 + r, fill=T["fg"],
+                                 outline=self.color, width=S(2))
 
 
 # ---------------------------------------------------------------- Dot / Keycap
