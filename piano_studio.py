@@ -112,11 +112,19 @@ DEFAULTS = {
 
 HOTKEYS = {"F6": 0x75, "F7": 0x76, "F8": 0x77, "F9": 0x78, "F10": 0x79,
            "F11": 0x7A, "F12": 0x7B, "Esc": 0x1B, "Pause": 0x13,
-           "Scroll Lock": 0x91, "Insert": 0x2D, "Home": 0x24, "End": 0x23}
+           "Scroll Lock": 0x91, "Insert": 0x2D, "Home": 0x24, "End": 0x23,
+           # mouse side buttons (XBUTTON1 = back/"Mouse 4", XBUTTON2 = forward/"Mouse 5")
+           # and wheel click - GetAsyncKeyState reads these like keys
+           "Mouse 4 (back)": 0x05, "Mouse 5 (forward)": 0x06, "Middle click": 0x04}
 VK_SLASH, VK_RETURN = 0xBF, 0x0D
 
 SHIFTED_SYMBOL = {"1": "!", "2": "@", "3": "#", "4": "$", "5": "%",
                   "6": "^", "7": "&", "8": "*", "9": "(", "0": ")"}
+
+
+def key_short(name):
+    """Hotkey name for small labels: "Mouse 4 (back)" -> "Mouse 4"."""
+    return str(name).split(" (")[0]
 
 
 def note_label(n):
@@ -779,8 +787,8 @@ class App(tk.Tk):
         elif key == "midi_dir":
             self._refresh_files()
         elif key in ("toggle_key", "panic_key") and hasattr(self, "cap_pause"):
-            self.cap_pause.set(self.cfg["toggle_key"])
-            self.cap_panic.set(self.cfg["panic_key"])
+            self.cap_pause.set(key_short(self.cfg["toggle_key"]))
+            self.cap_panic.set(key_short(self.cfg["panic_key"]))
         elif key == "party_split" and hasattr(self, "split_hint"):
             self.split_hint.config(text=party.SPLIT_HINTS.get(self.cfg["party_split"], ""))
         elif key == "instrument":
@@ -870,7 +878,7 @@ class App(tk.Tk):
                                     ("cap_panic", "panic_key", "Panic")):
             row = ui.frame(hints)
             row.pack(fill="x", pady=S(3))
-            cap = ui.Keycap(row, self.cfg[key])
+            cap = ui.Keycap(row, key_short(self.cfg[key]))
             cap.pack(side="left")
             setattr(self, cap_attr, cap)
             ui.label(row, what, "small", "muted").pack(side="left", padx=(S(8), 0))
@@ -995,7 +1003,7 @@ class App(tk.Tk):
 
     def _hot_combo(self, parent, var):
         return ttk.Combobox(parent, textvariable=self.v[var], values=list(HOTKEYS),
-                            width=11, state="readonly")
+                            width=16, state="readonly")
 
     # ---------------------------------------------------------------- live page
     def _build_live(self, page):
@@ -1317,7 +1325,7 @@ class App(tk.Tk):
         self.split_hint = ui.label(b, party.SPLIT_HINTS.get(self.cfg["party_split"], ""),
                                    "small", "muted", wraplength=S(280))
         self.split_hint.pack(anchor="w", fill="x")
-        r = g.row("Pause everyone", f"or {self.cfg['toggle_key']}")
+        r = g.row("Pause everyone", f"or {key_short(self.cfg['toggle_key'])}")
         self.pause_all_btn = ui.Button(r, "Pause all", self.toggle_pause, "secondary",
                                        small=True, fit=("Resume all",))
         self.pause_all_btn.pack(side="right")
@@ -1404,8 +1412,8 @@ class App(tk.Tk):
             self._spin(g.row(name, hint), key, lo, hi).pack(side="right")
 
         g = ui.Group(a, "Hotkeys").pack(fill="x", pady=(S(18), 0))
-        self._hot_combo(g.row("Pause and resume"), "toggle_key").pack(side="right")
-        self._hot_combo(g.row("Panic", "Stops playback and releases every key"),
+        self._hot_combo(g.row("Pause and resume", "Mouse buttons too"), "toggle_key").pack(side="right")
+        self._hot_combo(g.row("Panic", "Stop + release all keys"),
                         "panic_key").pack(side="right")
         self.updater.build_settings_group(a)
 
@@ -1546,7 +1554,7 @@ class App(tk.Tk):
 
     def _blocked_reason(self):
         if self.paused:
-            return f"Paused ({self.cfg['toggle_key']})"
+            return f"Paused ({key_short(self.cfg['toggle_key'])})"
         if self.chat_paused:
             return "Paused (chat)"
         if self.cfg["require_focus"] and user32 is not None:
@@ -1625,6 +1633,8 @@ class App(tk.Tk):
                 "panic": HOTKEYS.get(self.cfg["panic_key"], 0x1B),
                 "slash": VK_SLASH, "enter": VK_RETURN, "esc": 0x1B,
             }
+            if checks["panic"] == checks["toggle"]:
+                checks.pop("panic")             # one button can't be both
             for name, vk in checks.items():
                 down = key_down(vk)
                 if down and not prev.get(name):
